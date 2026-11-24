@@ -2563,6 +2563,7 @@ export class Session {
     mimetype: string,
     fileName: string,
     opts?: SendOpts,
+    caption?: string,
   ): Promise<{ id: string }> {
     if (!this.sock) throw new Error("Session not connected");
     const jid = this.toJid(phone);
@@ -2572,11 +2573,12 @@ export class Session {
     const buffer = Buffer.from(await res.arrayBuffer());
     const sent = await this.trackBridgeSend(jid, () =>
       kind === "video"
-        ? this.sock!.sendMessage(jid, { video: buffer, mimetype: mimetype || "video/mp4" })
+        ? this.sock!.sendMessage(jid, { video: buffer, mimetype: mimetype || "video/mp4", ...(caption ? { caption } : {}) })
         : this.sock!.sendMessage(jid, {
             document: buffer,
             mimetype: mimetype || "application/octet-stream",
             fileName: fileName || "file",
+            ...(caption ? { caption } : {}),
           }),
     );
     const id = sent?.key?.id || "";

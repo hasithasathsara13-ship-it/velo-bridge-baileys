@@ -128,8 +128,8 @@ messageRouter.post("/send-audio", async (req: Request, res: Response) => {
  */
 for (const kind of ["document", "video"] as const) {
   messageRouter.post(`/send-${kind}`, async (req: Request, res: Response) => {
-    const { shop_id, phone_number, file_url, mimetype, file_name } = req.body as {
-      shop_id?: string; phone_number?: string; file_url?: string; mimetype?: string; file_name?: string;
+    const { shop_id, phone_number, file_url, mimetype, file_name, caption } = req.body as {
+      shop_id?: string; phone_number?: string; file_url?: string; mimetype?: string; file_name?: string; caption?: string;
     };
     if (!shop_id || !phone_number || !file_url) {
       return res.status(400).json({ error: "Missing fields" });
@@ -139,7 +139,15 @@ for (const kind of ["document", "video"] as const) {
       return res.status(404).json({ error: "Session not connected" });
     }
     try {
-      const result = await session.sendFile(phone_number, kind, file_url, mimetype || "", file_name || "file", HTTP_SEND_OPTS);
+      const result = await session.sendFile(
+        phone_number,
+        kind,
+        file_url,
+        mimetype || "",
+        file_name || "file",
+        HTTP_SEND_OPTS,
+        typeof caption === "string" && caption.trim() ? caption.trim() : undefined,
+      );
       res.json({ ok: true, id: result.id, wa_message_id: result.id });
     } catch (err: unknown) {
       respondSendError(res, err, `message/send-${kind}`, "Send failed");

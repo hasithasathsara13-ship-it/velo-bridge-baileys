@@ -1498,7 +1498,11 @@ export class Session {
 
     try {
       if (isMedia) {
-        caption = content.imageMessage?.caption || content.videoMessage?.caption || "";
+        caption =
+          content.imageMessage?.caption ||
+          content.videoMessage?.caption ||
+          content.documentMessage?.caption ||
+          "";
         try {
           const buffer = (await downloadMediaMessage(
             msg,
@@ -2571,13 +2575,17 @@ export class Session {
     const res = await fetch(fileUrl, { signal: AbortSignal.timeout(MEDIA_FETCH_TIMEOUT_MS) });
     if (!res.ok) throw new Error(`Failed to fetch file: ${res.status}`);
     const buffer = Buffer.from(await res.arrayBuffer());
+    const resolvedName = fileName || "file";
+    const resolvedDocMime =
+      mimetype ||
+      (resolvedName.toLowerCase().endsWith(".pdf") ? "application/pdf" : "application/octet-stream");
     const sent = await this.trackBridgeSend(jid, () =>
       kind === "video"
         ? this.sock!.sendMessage(jid, { video: buffer, mimetype: mimetype || "video/mp4", ...(caption ? { caption } : {}) })
         : this.sock!.sendMessage(jid, {
             document: buffer,
-            mimetype: mimetype || "application/octet-stream",
-            fileName: fileName || "file",
+            mimetype: resolvedDocMime,
+            fileName: resolvedName,
             ...(caption ? { caption } : {}),
           }),
     );

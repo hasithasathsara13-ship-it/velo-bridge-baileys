@@ -124,7 +124,7 @@ messageRouter.post("/send-audio", async (req: Request, res: Response) => {
 
 /**
  * POST /message/send-document or /message/send-video
- * Body: { shop_id, phone_number, file_url, mimetype, file_name }
+ * Body: { shop_id, phone_number, file_url, mimetype, file_name, caption? }
  */
 for (const kind of ["document", "video"] as const) {
   messageRouter.post(`/send-${kind}`, async (req: Request, res: Response) => {
@@ -139,6 +139,13 @@ for (const kind of ["document", "video"] as const) {
       return res.status(404).json({ error: "Session not connected" });
     }
     try {
+      const cleanCaption = typeof caption === "string" && caption.trim() ? caption.trim() : undefined;
+      console.log(`[message/send-${kind}]`, {
+        shop_id,
+        phone_number,
+        file_name: file_name || "file",
+        caption_len: cleanCaption?.length ?? 0,
+      });
       const result = await session.sendFile(
         phone_number,
         kind,
@@ -146,9 +153,14 @@ for (const kind of ["document", "video"] as const) {
         mimetype || "",
         file_name || "file",
         HTTP_SEND_OPTS,
-        typeof caption === "string" && caption.trim() ? caption.trim() : undefined,
+        cleanCaption,
       );
-      res.json({ ok: true, id: result.id, wa_message_id: result.id });
+      res.json({
+        ok: true,
+        id: result.id,
+        wa_message_id: result.id,
+        caption_sent: Boolean(cleanCaption),
+      });
     } catch (err: unknown) {
       respondSendError(res, err, `message/send-${kind}`, "Send failed");
     }

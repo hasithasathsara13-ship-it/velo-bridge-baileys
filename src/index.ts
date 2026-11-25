@@ -25,6 +25,7 @@ app.get("/health", (_req, res) => {
     uptime: process.uptime(),
     sessionCount: sessions.length,
     connectedCount: sessions.filter((s) => s.status === "connected").length,
+    features: ["document-caption"],
   });
 });
 

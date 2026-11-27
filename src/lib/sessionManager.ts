@@ -174,7 +174,7 @@ function createLimiter(concurrency: number) {
 const contactSyncLimit = createLimiter(3);
 
 /** Max time to wait for an image/audio/file download before giving up. */
-const MEDIA_FETCH_TIMEOUT_MS = 15_000;
+const MEDIA_FETCH_TIMEOUT_MS = 30_000;
 /** Bot HTTP call: the frontend route may run up to 60s (maxDuration), so wait a bit longer. */
 const BOT_FETCH_TIMEOUT_MS = 65_000;
 /** Pauses before retry #1 and #2 when the bot endpoint fails fast (network error / 5xx / 429). */
@@ -2202,9 +2202,16 @@ export class Session {
         }
         const msg = e instanceof Error ? e.message : String(e);
         lastError = msg;
-        if (attempt === 1 && /connection (closed|lost|terminated)|not connected|session not connected/i.test(msg)) {
-          console.warn(`[bot] ${label} for ${phone} hit "${msg}" — nothing was sent, retrying once in 3s`);
-          await sleep(3000);
+        const isPermanentHttpClientError =
+          /Failed to fetch image_url: HTTP 4\d\d\b/i.test(msg) && !/HTTP 429\b/i.test(msg);
+        const isPreSendTransientError =
+          !isPermanentHttpClientError &&
+          /connection (closed|lost|terminated)|not connected|session not connected|TimeoutError|aborted due to timeout|ECONNRESET|ETIMEDOUT|fetch failed|Failed to fetch image_url after retries/i.test(
+            msg,
+          );
+        if (attempt === 1 && isPreSendTransientError) {
+          console.warn(`[bot] ${label} for ${phone} hit "${msg}" — nothing was sent, retrying once in 2s`);
+          await sleep(2000);
           continue;
         }
         console.error(`[bot] ${label} FAILED for ${phone} (not retried to avoid a duplicate):`, e);
@@ -2475,29 +2482,36 @@ export class Session {
       const base64Part = commaIdx >= 0 ? imageUrl.slice(commaIdx + 1) : imageUrl;
       buffer = Buffer.from(base64Part, "base64");
     } else {
-      for (let attempt = 0; attempt < 2; attempt++) {
+      let lastFetchErr: string | null = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
         try {
           const res = await fetch(imageUrl, { signal: AbortSignal.timeout(MEDIA_FETCH_TIMEOUT_MS) });
           if (res.ok) {
             buffer = Buffer.from(await res.arrayBuffer());
             break;
           }
+          lastFetchErr = `Failed to fetch image_url: HTTP ${res.status} (${imageUrl})`;
           if (res.status !== 429 && res.status < 500) {
-            throw new Error(`Failed to fetch image_url: ${res.status}`);
+            // Permanent client/storage error (400/403/404): never retry or fall back to raw URL
+            throw new Error(lastFetchErr);
           }
         } catch (err) {
-          if (attempt === 1) {
-            console.warn(`[session ${this.info.shopId}] sendImage buffer fetch failed, using URL fallback:`, err);
-          } else {
-            await sleep(350);
+          const errMsg = err instanceof Error ? err.message : String(err);
+          lastFetchErr = errMsg;
+          if (/Failed to fetch image_url: HTTP 4\d\d\b/i.test(errMsg) && !/HTTP 429\b/i.test(errMsg)) {
+            throw err;
+          }
+          if (attempt < 2) {
+            await sleep(attempt === 0 ? 400 : 1000);
           }
         }
       }
+      if (!buffer) {
+        throw new Error(lastFetchErr || `Failed to fetch image_url after retries: ${imageUrl}`);
+      }
     }
 
-    const mediaPayload = buffer
-      ? { image: buffer, caption: caption || undefined }
-      : { image: { url: imageUrl }, caption: caption || undefined };
+    const mediaPayload = { image: buffer, caption: caption || undefined };
 
     const sent = await this.trackBridgeSend(jid, () =>
       this.sock!.sendMessage(jid, mediaPayload),

@@ -2,6 +2,8 @@ import makeWASocket, {
   useMultiFileAuthState,
   DisconnectReason,
   downloadMediaMessage,
+  fetchLatestWaWebVersion,
+  fetchLatestBaileysVersion,
   makeCacheableSignalKeyStore,
   normalizeMessageContent,
   proto,
@@ -183,6 +185,58 @@ const BOT_RETRY_DELAYS_MS = [2000, 5000];
 const BOT_TURN_WATCHDOG_MS = 240_000;
 /** How many customers of ONE business may have a bot turn running at once. The rest wait their turn. */
 const BOT_MAX_CONCURRENT_PER_SESSION = Math.max(1, Number(process.env.BOT_MAX_CONCURRENT_PER_SESSION) || 4);
+
+// ─── Dynamic WhatsApp Web Version Cache ──────────────────────────────────────
+// WhatsApp periodically rejects stale bundled Baileys versions with HTTP 405.
+// Cache the live version from web.whatsapp.com across all sessions (30m TTL)
+// and automatically invalidate on any 405 close so reconnects self-heal.
+const WA_VERSION_TTL_MS = 30 * 60 * 1000;
+let cachedWaVersion: { version: [number, number, number]; fetchedAt: number } | null = null;
+let waVersionInFlight: Promise<[number, number, number] | undefined> | null = null;
+
+function invalidateWaWebVersionCache(): void {
+  cachedWaVersion = null;
+}
+
+async function getWaWebVersion(forceRefresh = false): Promise<[number, number, number] | undefined> {
+  if (!forceRefresh && cachedWaVersion && Date.now() - cachedWaVersion.fetchedAt < WA_VERSION_TTL_MS) {
+    return cachedWaVersion.version;
+  }
+  if (waVersionInFlight) return waVersionInFlight;
+
+  waVersionInFlight = (async () => {
+    try {
+      const res = await withTimeout(fetchLatestWaWebVersion({}), 8_000, null);
+      if (res?.version && Array.isArray(res.version) && res.version.length === 3) {
+        const ver = res.version as [number, number, number];
+        const prev = cachedWaVersion?.version?.join(".");
+        cachedWaVersion = { version: ver, fetchedAt: Date.now() };
+        if (prev !== ver.join(".")) {
+          console.log(`[bridge-baileys] Using live WA Web version: ${ver.join(".")} (isLatest=${res.isLatest})`);
+        }
+        return ver;
+      }
+    } catch (err: any) {
+      console.warn("[bridge-baileys] fetchLatestWaWebVersion failed:", err?.message || err);
+    }
+
+    if (cachedWaVersion) return cachedWaVersion.version;
+
+    try {
+      const fb = await withTimeout(fetchLatestBaileysVersion(), 5_000, null);
+      if (fb?.version && Array.isArray(fb.version) && fb.version.length === 3) {
+        return fb.version as [number, number, number];
+      }
+    } catch {
+      /* fall back to Baileys default */
+    }
+    return undefined;
+  })().finally(() => {
+    waVersionInFlight = null;
+  });
+
+  return waVersionInFlight;
+}
 
 async function uploadInboundMedia(shopId: string, buffer: Buffer, mime: string): Promise<string | null> {
   try {
@@ -615,7 +669,9 @@ export class Session {
     // reconnects with registered creds, but it is still a brand-new number).
     if (!state.creds.registered) this.wasUnpaired = true;
 
+    const waVersion = await getWaWebVersion();
     const sock = makeWASocket({
+      ...(waVersion ? { version: waVersion } : {}),
       logger,
       auth: {
         creds: state.creds,
@@ -859,6 +915,12 @@ export class Session {
       this.info.status = "connecting";
       // Fire-and-forget: a slow database must never delay the reconnect.
       void this.markConnected(false);
+
+      // HTTP 405 means WhatsApp rejected the client version — clear the cached
+      // WA Web version so the very next reconnect fetches the newest live build.
+      if (statusCode === 405) {
+        invalidateWaWebVersionCache();
+      }
 
       if (!this.reconnecting) {
         console.warn(`[session ${this.info.shopId}] connection closed (reconnecting) — reason: ${statusCode ?? "unknown"}`);

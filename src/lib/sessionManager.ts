@@ -18,6 +18,9 @@ import { Boom } from "@hapi/boom";
 import { pino } from "pino";
 import * as path from "path";
 import * as fs from "fs";
+import * as crypto from "crypto";
+import { Readable } from "stream";
+import { pipeline } from "stream/promises";
 import * as QRCode from "qrcode";
 import { getSupabase } from "./supabase.js";
 import { AB, SendBlockedError, SendGuard } from "./antiBan.js";
@@ -33,6 +36,133 @@ export interface SendOpts {
 const DEFAULT_SEND_WAIT_MS = 60_000;
 /** Hard cap on text bubbles per bot turn (a runaway model must not flood a chat). */
 const MAX_BOT_BUBBLES = 8;
+
+// ─── Disk-Cached Streaming Product Video Helpers (Zero RAM Spike / Low Egress) ──
+const VIDEO_CACHE_DIR = path.resolve(process.cwd(), "cache", "videos");
+const MAX_VIDEO_CACHE_BYTES = 500 * 1024 * 1024; // 500 MB LRU cap on VPS disk
+const MAX_PRODUCT_VIDEO_BYTES = 22 * 1024 * 1024; // 20 MB product cap + small headroom
+const MAX_CONCURRENT_VIDEO_SENDS = 2; // Cap global concurrent uploads so other businesses never slow down
+const videoDownloadInFlight = new Map<string, Promise<{ filePath: string; mimetype: string }>>();
+let activeVideoSends = 0;
+const videoSendWaiters: Array<() => void> = [];
+
+async function withVideoSendSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (activeVideoSends >= MAX_CONCURRENT_VIDEO_SENDS) {
+    await new Promise<void>((resolve) => videoSendWaiters.push(resolve));
+  }
+  activeVideoSends++;
+  try {
+    return await fn();
+  } finally {
+    activeVideoSends = Math.max(0, activeVideoSends - 1);
+    const next = videoSendWaiters.shift();
+    if (next) next();
+  }
+}
+
+function pruneVideoCacheIfNeeded(): void {
+  try {
+    if (!fs.existsSync(VIDEO_CACHE_DIR)) return;
+    const entries = fs
+      .readdirSync(VIDEO_CACHE_DIR)
+      .filter((f) => !f.endsWith(".tmp"))
+      .map((name) => {
+        const full = path.join(VIDEO_CACHE_DIR, name);
+        try {
+          const st = fs.statSync(full);
+          return { full, size: st.size, mtimeMs: st.mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter((e): e is { full: string; size: number; mtimeMs: number } => Boolean(e));
+    let total = entries.reduce((sum, e) => sum + e.size, 0);
+    if (total <= MAX_VIDEO_CACHE_BYTES) return;
+    entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const e of entries) {
+      if (total <= MAX_VIDEO_CACHE_BYTES * 0.8) break;
+      try {
+        fs.unlinkSync(e.full);
+        total -= e.size;
+      } catch {
+        /* ignore */
+      }
+    }
+  } catch {
+    /* non-fatal */
+  }
+}
+
+function inferVideoMetaFromUrl(videoUrl: string): { ext: string; mimetype: string } {
+  const lower = videoUrl.toLowerCase();
+  if (/\.mov(?:$|[?#])/.test(lower)) return { ext: "mov", mimetype: "video/quicktime" };
+  if (/\.webm(?:$|[?#])/.test(lower)) return { ext: "webm", mimetype: "video/webm" };
+  if (/\.3gp(?:$|[?#])/.test(lower)) return { ext: "3gp", mimetype: "video/3gpp" };
+  return { ext: "mp4", mimetype: "video/mp4" };
+}
+
+async function ensureCachedProductVideo(
+  videoUrl: string,
+): Promise<{ filePath: string; mimetype: string }> {
+  const cleanUrl = videoUrl.trim();
+  const { ext, mimetype } = inferVideoMetaFromUrl(cleanUrl);
+  const hash = crypto.createHash("sha256").update(cleanUrl).digest("hex").slice(0, 24);
+  const filePath = path.join(VIDEO_CACHE_DIR, `${hash}.${ext}`);
+
+  try {
+    const st = fs.statSync(filePath);
+    if (st.size > 0) {
+      // Touch mtime for LRU freshness
+      const now = new Date();
+      fs.utimesSync(filePath, now, now);
+      return { filePath, mimetype };
+    }
+  } catch {
+    /* cache miss */
+  }
+
+  const existing = videoDownloadInFlight.get(cleanUrl);
+  if (existing) return existing;
+
+  const downloadPromise = (async () => {
+    fs.mkdirSync(VIDEO_CACHE_DIR, { recursive: true });
+    const tmpPath = `${filePath}.${Date.now()}.tmp`;
+    try {
+      const res = await fetch(cleanUrl, { signal: AbortSignal.timeout(45_000) });
+      if (!res.ok || !res.body) {
+        throw new Error(`Failed to fetch product video_url: HTTP ${res.status}`);
+      }
+      const declaredLen = Number(res.headers.get("content-length") || 0);
+      if (declaredLen > MAX_PRODUCT_VIDEO_BYTES) {
+        throw new Error(`Product video exceeds 20 MB limit (${(declaredLen / (1024 * 1024)).toFixed(1)} MB)`);
+      }
+      const contentType = (res.headers.get("content-type") || "").split(";")[0].trim().toLowerCase();
+      const resolvedMime = contentType.startsWith("video/") ? contentType : mimetype;
+      const nodeStream = Readable.fromWeb(res.body as unknown as import("stream/web").ReadableStream);
+      await pipeline(nodeStream, fs.createWriteStream(tmpPath));
+      const stat = fs.statSync(tmpPath);
+      if (stat.size <= 0 || stat.size > MAX_PRODUCT_VIDEO_BYTES) {
+        fs.unlinkSync(tmpPath);
+        throw new Error(`Downloaded product video invalid size (${stat.size} bytes)`);
+      }
+      fs.renameSync(tmpPath, filePath);
+      pruneVideoCacheIfNeeded();
+      return { filePath, mimetype: resolvedMime };
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {
+        /* ignore */
+      }
+      throw err;
+    } finally {
+      videoDownloadInFlight.delete(cleanUrl);
+    }
+  })();
+
+  videoDownloadInFlight.set(cleanUrl, downloadPromise);
+  return downloadPromise;
+}
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -2028,6 +2158,7 @@ export class Session {
         ok?: boolean;
         bubbles?: string[];
         images?: string[];
+        videos?: string[];
         audios?: string[];
         reviews_link?: string;
         // Ordered product cards: each is ONE WhatsApp message = photo + its own
@@ -2051,10 +2182,12 @@ export class Session {
       const rawDispatches = Array.isArray(data.media_dispatches) ? data.media_dispatches : [];
 
       // Nothing to send (paused bot, duplicate, quota…) — don't mark as read.
+      const videos = (data.videos || []).filter((url) => url && typeof url === "string" && url.trim());
       const hasOutput =
         (data.bubbles || []).some((b) => b.trim()) ||
         (data.greeting_bubbles || []).some((b) => b.trim()) ||
         (data.images || []).length > 0 ||
+        videos.length > 0 ||
         captionedImages.length > 0 ||
         (data.audios || []).length > 0;
       if (hasOutput) await this.markReadBeforeReply(phone);
@@ -2147,6 +2280,13 @@ export class Session {
         }
         await flushMediaAck();
 
+        // Send product videos right after captioned product cards
+        for (const url of videos.slice(0, 2)) {
+          if (await this.sendReplyPiece(phone, "video", () => this.sendVideo(phone, url))) {
+            await randomDelay(1200, 2200);
+          }
+        }
+
         // Send audio voices for showcase products
         for (const url of (data.audios || []).slice(0, 5)) {
           if (await this.sendReplyPiece(phone, "audio", () => this.sendAudio(phone, { url }))) {
@@ -2191,6 +2331,13 @@ export class Session {
         }
       }
       await flushMediaAck();
+
+      // 2b. Send product video(s) (streamed from disk cache with global concurrency cap)
+      for (const url of videos.slice(0, 2)) {
+        if (await this.sendReplyPiece(phone, "video", () => this.sendVideo(phone, url))) {
+          await randomDelay(1200, 2200);
+        }
+      }
 
       // 3. Send answer / product description bubbles third
       for (const b of replyBubbles.slice(0, MAX_BOT_BUBBLES)) {
@@ -2593,6 +2740,41 @@ export class Session {
       void this.attachOutgoingWaId(phone, id, imageUrl);
     }
     return { id };
+  }
+
+  async sendVideo(
+    phone: string,
+    videoUrl: string,
+    caption?: string,
+    showTyping: boolean = true,
+    opts?: SendOpts,
+  ): Promise<{ id: string }> {
+    if (!this.sock) throw new Error("Session not connected");
+    const jid = this.toJid(phone);
+    await this.reserveSend(phone, opts);
+
+    if (showTyping) {
+      await this.showTyping(phone, 1500);
+    }
+
+    return withVideoSendSlot(async () => {
+      const { filePath, mimetype } = await ensureCachedProductVideo(videoUrl);
+      const sent = await this.trackBridgeSend(jid, () =>
+        this.sock!.sendMessage(jid, {
+          video: { url: filePath },
+          mimetype,
+          ...(caption ? { caption } : {}),
+        }),
+      );
+      const id = sent?.key?.id || "";
+      if (!id && !sent) {
+        throw new Error("WhatsApp sendMessage (video) returned empty response");
+      }
+      if (id && videoUrl) {
+        void this.attachOutgoingWaId(phone, id, videoUrl);
+      }
+      return { id };
+    });
   }
 
   async sendAudio(

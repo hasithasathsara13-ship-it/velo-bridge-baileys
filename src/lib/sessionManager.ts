@@ -2267,11 +2267,11 @@ export class Session {
             }
           }
         }
-        // Then each product as a single photo+caption message, 1-2s apart.
+        // Then each product as a single photo+caption message, 1-2s apart (no typing bubble for photos).
         for (const card of captionedImages.slice(0, 30)) {
           const url = String(card.url).trim();
           const outcome = await this.sendReplyPieceDetailed(phone, "product card", () =>
-            this.sendImage(phone, url, (card.caption || "").trim() || undefined),
+            this.sendImage(phone, url, (card.caption || "").trim() || undefined, false),
           );
           recordSendOutcome(url, outcome);
           if (outcome.ok) {
@@ -2320,10 +2320,10 @@ export class Session {
         }
       }
 
-      // 2. Send images (product photos) second
+      // 2. Send images (product photos) second (no typing bubble for photos)
       for (const url of images.slice(0, 30)) {
         const outcome = await this.sendReplyPieceDetailed(phone, "image", () =>
-          this.sendImage(phone, url),
+          this.sendImage(phone, url, undefined, false),
         );
         recordSendOutcome(url, outcome);
         if (outcome.ok) {
@@ -2674,14 +2674,14 @@ export class Session {
     return { id };
   }
 
-  async sendImage(phone: string, imageUrl: string, caption?: string, showTyping: boolean = true, opts?: SendOpts): Promise<{ id: string }> {
+  async sendImage(phone: string, imageUrl: string, caption?: string, showTyping: boolean = false, opts?: SendOpts): Promise<{ id: string }> {
     if (!this.sock) throw new Error("Session not connected");
     const jid = this.toJid(phone);
     await this.reserveSend(phone, opts);
 
-    // Show typing indicator before sending image
+    // Do not show typing bubble for photos by default (including photo+caption product cards).
     if (showTyping) {
-      await this.showTyping(phone, 1500); // 1.5 seconds typing for images
+      await this.showTyping(phone, 1500);
     }
 
     // Separate buffer download (safe to retry) from sock.sendMessage (never duplicated on timeout)

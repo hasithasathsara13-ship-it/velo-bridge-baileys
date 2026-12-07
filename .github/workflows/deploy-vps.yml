@@ -1,0 +1,35 @@
+name: Deploy Baileys Bridge to Hostinger VPS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-velo-bridge
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Deploy Bridge to Hostinger VPS via SSH
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST || '189.31.44.97' }}
+          VPS_USER: ${{ secrets.VPS_USER || 'root' }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          if [ -z "$VPS_SSH_KEY" ]; then
+            echo "ERROR: Add VPS_SSH_KEY in GitHub Repo Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh -i ~/.ssh/deploy_key \
+              -o StrictHostKeyChecking=accept-new \
+              -o ServerAliveInterval=15 \
+              "${VPS_USER}@${VPS_HOST}" \
+              'export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH"; cd /opt/velo/velo-bridge-baileys && git fetch origin main && git reset --hard origin/main && npm ci --no-audit --no-fund && npm run build && pm2 restart velo-bridge-baileys --update-env && pm2 save && sleep 5 && curl -fsS http://127.0.0.1:3002/health'

@@ -30,10 +30,14 @@ function respondSendError(res: Response, err: unknown, label: string, fallback: 
  * Body: { shop_id, phone_number, message }
  */
 messageRouter.post("/send-text", async (req: Request, res: Response) => {
-  const { shop_id, phone_number, message, kind } = req.body as {
-    shop_id?: string; phone_number?: string; message?: string; kind?: string;
+  const { shop_id, phone_number, message, messages, kind } = req.body as {
+    shop_id?: string; phone_number?: string; message?: string; messages?: string[]; kind?: string;
   };
-  if (!shop_id || !phone_number || !message) {
+  const proactiveTexts = Array.isArray(messages)
+    ? messages.map((m) => String(m ?? "").trim()).filter(Boolean)
+    : [];
+  const hasPayload = Boolean(message) || (kind === "proactive" && proactiveTexts.length > 0);
+  if (!shop_id || !phone_number || !hasPayload) {
     return res.status(400).json({ error: "Missing shop_id, phone_number, or message" });
   }
 
@@ -44,15 +48,16 @@ messageRouter.post("/send-text", async (req: Request, res: Response) => {
 
   try {
     // kind=proactive: a follow-up that is not an answer to a customer message
-    // (e.g. a reminder). It is queued and sent slowly under stricter rules, so
-    // the reply here is 202 "accepted", not "delivered".
+    // (e.g. a reminder). Supports 1 or more separate bubbles (`messages[]`) sent
+    // under ONE anti-ban proactive slot (so Smart + Custom both deliver cleanly).
     if (kind === "proactive") {
-      const queued = await session.queueProactive(phone_number, message);
-      return res.status(202).json({ ok: true, queued: true, position: queued.position });
+      const payload = proactiveTexts.length > 0 ? proactiveTexts : [String(message ?? "")];
+      const queued = await session.queueProactive(phone_number, payload);
+      return res.status(202).json({ ok: true, queued: true, position: queued.position, count: payload.length });
     }
     // Admin sends: fast dispatch without artificial typing delay unless specifically requested
     const showTyping = (req.body as { show_typing?: boolean }).show_typing === true;
-    const result = await session.sendText(phone_number, message, showTyping, HTTP_SEND_OPTS);
+    const result = await session.sendText(phone_number, String(message ?? ""), showTyping, HTTP_SEND_OPTS);
     // NOTE: we deliberately do NOT insert into `messages` here.
     // Admin-initiated sends are already persisted by the frontend, so inserting
     // again would show the message twice in the chat interface.

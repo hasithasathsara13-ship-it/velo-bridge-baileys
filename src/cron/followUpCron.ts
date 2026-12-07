@@ -554,18 +554,72 @@ export function calculateLeadScore(
   return score;
 }
 
+export interface FollowUpPlannedMessage {
+  text: string;
+  kind: "checkout" | "interest" | "custom";
+  source: "custom" | "template";
+}
+
 interface QualifiedCandidate {
   candidateId: string;
   phone: string;
   score: number;
   lastCustomerAt: number;
-  messageText: string;
-  kind: "checkout" | "interest" | "custom";
-  source: "custom" | "template";
+  messages: FollowUpPlannedMessage[];
   productId: string | null;
   productName: string | null;
   reminderKind: string | null;
   chatLabelIds: string | null;
+}
+
+/**
+ * Build all follow-up messages for a qualified lead:
+ * - When ONLY Smart Follow-Up is enabled -> sends Smart message (1 message).
+ * - When ONLY Custom Follow-Up is enabled -> sends Custom template (1 message).
+ * - When BOTH Smart AND Custom Follow-Up are enabled -> sends BOTH as 2 separate
+ *   messages (Smart first, then Custom; deduplicated only if identical text).
+ */
+export function buildCronFollowUpMessages(
+  biz: {
+    followup_smart_enabled?: boolean | null;
+    followup_custom_enabled?: boolean | null;
+    followup_custom_template?: string | null;
+  },
+  evalResult: Extract<CandidateEvalResult, { eligible: true }>,
+): FollowUpPlannedMessage[] {
+  const { matchedProduct, topics, language, isCheckoutStage } = evalResult;
+  const out: FollowUpPlannedMessage[] = [];
+  const smartEnabled = biz.followup_smart_enabled !== false;
+  const customEnabled = Boolean(biz.followup_custom_enabled && biz.followup_custom_template?.trim());
+
+  if (smartEnabled) {
+    const smartText = templateFollowUp(
+      matchedProduct,
+      topics,
+      language,
+      isCheckoutStage ? "checkout" : "interest",
+    ).trim();
+    if (smartText) {
+      out.push({
+        text: smartText,
+        kind: isCheckoutStage ? "checkout" : "interest",
+        source: "template",
+      });
+    }
+  }
+
+  if (customEnabled && biz.followup_custom_template) {
+    const customText = fillCustomTemplate(biz.followup_custom_template, matchedProduct).trim();
+    if (customText && !out.some((m) => m.text === customText)) {
+      out.push({
+        text: customText,
+        kind: "custom",
+        source: "custom",
+      });
+    }
+  }
+
+  return out;
 }
 
 /**
@@ -740,28 +794,8 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
       );
     };
 
-    const buildLeadMessage = (evalResult: Extract<CandidateEvalResult, { eligible: true }>) => {
-      const { matchedProduct, topics, language, isCheckoutStage } = evalResult;
-      if (biz.followup_custom_enabled && biz.followup_custom_template) {
-        const customText = fillCustomTemplate(biz.followup_custom_template, matchedProduct);
-        return {
-          messageText: customText,
-          kind: "custom" as const,
-          source: "custom" as const,
-        };
-      }
-      const messageText = templateFollowUp(
-        matchedProduct,
-        topics,
-        language,
-        isCheckoutStage ? "checkout" : "interest",
-      );
-      return {
-        messageText,
-        kind: (isCheckoutStage ? "checkout" : "interest") as "checkout" | "interest",
-        source: "template" as const,
-      };
-    };
+    const buildLeadMessages = (evalResult: Extract<CandidateEvalResult, { eligible: true }>): FollowUpPlannedMessage[] =>
+      buildCronFollowUpMessages(biz, evalResult);
 
     for (const c of candidates) {
       try {
@@ -809,8 +843,8 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
           continue;
         }
 
-        const built = buildLeadMessage(evaluation);
-        if (!built.messageText.trim()) {
+        const builtMessages = buildLeadMessages(evaluation);
+        if (builtMessages.length === 0) {
           continue;
         }
 
@@ -819,9 +853,7 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
           phone,
           score: evaluation.score,
           lastCustomerAt: evaluation.lastCustomerAt,
-          messageText: built.messageText,
-          kind: built.kind,
-          source: built.source,
+          messages: builtMessages,
           productId: evaluation.matchedProduct?.id ?? null,
           productName: evaluation.matchedProduct?.name ?? null,
           reminderKind: c.reminder_kind ?? null,
@@ -894,20 +926,16 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
           continue;
         }
 
-        let finalText = lead.messageText;
+        let finalMessages = lead.messages;
         let finalProductId = lead.productId;
         let finalProductName = lead.productName;
-        let finalKind = lead.kind;
-        let finalSource = lead.source;
 
         if ((freshEval.matchedProduct?.name ?? null) !== lead.productName || (freshEval.matchedProduct?.id ?? null) !== lead.productId) {
-          const rebuilt = buildLeadMessage(freshEval);
-          if (!rebuilt.messageText.trim()) continue;
-          finalText = rebuilt.messageText;
+          const rebuilt = buildLeadMessages(freshEval);
+          if (rebuilt.length === 0) continue;
+          finalMessages = rebuilt;
           finalProductId = freshEval.matchedProduct?.id ?? null;
           finalProductName = freshEval.matchedProduct?.name ?? null;
-          finalKind = rebuilt.kind;
-          finalSource = rebuilt.source;
         }
 
         // Atomic conditional claim so concurrent cron runners cannot double-send
@@ -924,36 +952,42 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
         }
 
         try {
-          // Queue directly into Baileys session's anti-ban proactive queue
-          // (automatically paces with 20s-60s jitter and simulates human typing)
-          await session.queueProactive(lead.phone, finalText);
+          // Queue ALL messages for this lead (Smart + Custom when both enabled)
+          // into ONE anti-ban proactive slot so they deliver as separate WhatsApp
+          // messages without triggering the 24h duplicate guard on message #2.
+          await session.queueProactive(
+            lead.phone,
+            finalMessages.map((m) => m.text),
+          );
         } catch (queueErr) {
           await sb.from("customers").update({ checkout_reminder_sent: false }).eq("id", lead.candidateId);
           throw queueErr;
         }
 
-        // Record in messages table WITHOUT exposing internal [interest reminder] marker
-        const metadata = {
-          is_followup_reminder: true,
-          reminder_kind: finalKind,
-          source: finalSource,
-          product_id: finalProductId,
-          product_name: finalProductName,
-        };
-        const { error: msgErr } = await sb.from("messages").insert({
-          shop_id: shopId,
-          phone_number: lead.phone,
-          role: "model",
-          content: finalText,
-          metadata,
-        });
-        if (msgErr && /metadata|PGRST204|42703/i.test(msgErr.message)) {
-          await sb.from("messages").insert({
+        // Record each follow-up message in the messages table WITHOUT exposing internal markers
+        for (const msg of finalMessages) {
+          const metadata = {
+            is_followup_reminder: true,
+            reminder_kind: msg.kind,
+            source: msg.source,
+            product_id: finalProductId,
+            product_name: finalProductName,
+          };
+          const { error: msgErr } = await sb.from("messages").insert({
             shop_id: shopId,
             phone_number: lead.phone,
             role: "model",
-            content: finalText,
+            content: msg.text,
+            metadata,
           });
+          if (msgErr && /metadata|PGRST204|42703/i.test(msgErr.message)) {
+            await sb.from("messages").insert({
+              shop_id: shopId,
+              phone_number: lead.phone,
+              role: "model",
+              content: msg.text,
+            });
+          }
         }
 
         try {

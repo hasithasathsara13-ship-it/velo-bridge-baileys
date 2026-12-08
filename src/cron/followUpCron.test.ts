@@ -2,8 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   applyOrderedLabelString,
+  buildCronFollowUpMessages,
   buildPhoneVariants,
   evaluateFollowUpCandidate,
+  fillCustomTemplate,
+  isNonSellableShowcaseItem,
   type FollowUpProduct,
 } from "./followUpCron.js";
 
@@ -218,6 +221,172 @@ test("Baileys cron suppresses follow-up on explicit decline and ignores bot prom
   if (withBotPromo.eligible) {
     assert.equal(withBotPromo.matchedProduct?.name, "Ladies Skinny");
   }
+});
+
+test("Baileys cron strictly requires Product Asked label, blocks Ordered/Cancelled/admin-replied, respects 4h/6h/12h wait, and excludes poster/size chart", () => {
+  const now = Date.parse("2026-12-08T10:00:00Z");
+  const arProducts: FollowUpProduct[] = [
+    { id: "p1", shop_id: "shop-ar", name: "Pattu Sulvar set", price: 0, price_variants: [{ label: "S", price: 3550 }], is_active: true },
+    { id: "p2", shop_id: "shop-ar", name: "poster", price: 0, is_active: true },
+    { id: "p3", shop_id: "shop-ar", name: "size chart", price: 0, is_active: true },
+  ];
+  assert.equal(isNonSellableShowcaseItem(arProducts[1]), true);
+  assert.equal(isNonSellableShowcaseItem(arProducts[2]), true);
+  assert.equal(isNonSellableShowcaseItem(arProducts[0]), false);
+
+  const msgs7hAgo = [
+    { role: "model", content: "Here is our size chart and Pattu Sulvar set!", created_at: new Date(now - 7 * HOUR + 20_000).toISOString() },
+    { role: "user", content: "Size chart?", created_at: new Date(now - 7 * HOUR + 10_000).toISOString() },
+    { role: "user", content: "Pattu Sulvar set price kiyada?", created_at: new Date(now - 7 * HOUR).toISOString() },
+  ];
+
+  // Missing Product Asked label -> BLOCKED
+  const noLabel = evaluateFollowUpCandidate({
+    shopId: "shop-ar",
+    msgsNewestFirst: msgs7hAgo,
+    ordersNewestFirst: [],
+    products: arProducts,
+    quietWindowMs: 6 * HOUR,
+    chatLabelIds: "",
+    now,
+  });
+  assert.equal(noLabel.eligible, false);
+  if (!noLabel.eligible) assert.equal(noLabel.reason, "no_interest");
+
+  // Ordered or Cancelled label -> BLOCKED even if Product Asked present
+  for (const label of ["sys-ordered", "sys-cancelled", "sys-ordered,sys-product-asked"]) {
+    const blocked = evaluateFollowUpCandidate({
+      shopId: "shop-ar",
+      msgsNewestFirst: msgs7hAgo,
+      ordersNewestFirst: [],
+      products: arProducts,
+      quietWindowMs: 6 * HOUR,
+      chatLabelIds: label,
+      now,
+    });
+    assert.equal(blocked.eligible, false);
+    if (!blocked.eligible) assert.equal(blocked.reason, "ordered");
+  }
+
+  // Wait timeframe enforcement: 5h quiet fails 6h wait, passes 4h wait
+  const msgs5hAgo = [
+    { role: "model", content: "Rs. 3,550", created_at: new Date(now - 5 * HOUR + 10_000).toISOString() },
+    { role: "user", content: "Pattu Sulvar set price?", created_at: new Date(now - 5 * HOUR).toISOString() },
+  ];
+  const tooEarly6h = evaluateFollowUpCandidate({
+    shopId: "shop-ar",
+    msgsNewestFirst: msgs5hAgo,
+    ordersNewestFirst: [],
+    products: arProducts,
+    quietWindowMs: 6 * HOUR,
+    chatLabelIds: "sys-product-asked",
+    now,
+  });
+  assert.equal(tooEarly6h.eligible, false);
+  if (!tooEarly6h.eligible) {
+    assert.equal(tooEarly6h.reason, "quiet");
+    assert.equal(tooEarly6h.clearReminder, false);
+  }
+
+  const ready4h = evaluateFollowUpCandidate({
+    shopId: "shop-ar",
+    msgsNewestFirst: msgs5hAgo,
+    ordersNewestFirst: [],
+    products: arProducts,
+    quietWindowMs: 4 * HOUR,
+    chatLabelIds: "sys-product-asked",
+    now,
+  });
+  assert.equal(ready4h.eligible, true);
+
+  // Admin manually replied after customer -> BLOCKED
+  const withAdmin = [
+    { role: "admin", content: "Facebook Link...", created_at: new Date(now - 10_000).toISOString() },
+    ...msgs7hAgo,
+  ];
+  const adminBlocked = evaluateFollowUpCandidate({
+    shopId: "shop-ar",
+    msgsNewestFirst: withAdmin,
+    ordersNewestFirst: [],
+    products: arProducts,
+    quietWindowMs: 6 * HOUR,
+    chatLabelIds: "sys-product-asked",
+    now,
+  });
+  assert.equal(adminBlocked.eligible, false);
+  if (!adminBlocked.eligible) assert.equal(adminBlocked.reason, "admin_replied");
+
+  // Eligible with Product Asked -> picks Pattu Sulvar set, NEVER "size chart" or "poster"
+  const ok = evaluateFollowUpCandidate({
+    shopId: "shop-ar",
+    msgsNewestFirst: msgs7hAgo,
+    ordersNewestFirst: [],
+    products: arProducts,
+    quietWindowMs: 6 * HOUR,
+    chatLabelIds: "sys-product-asked",
+    now,
+  });
+  assert.equal(ok.eligible, true);
+  if (ok.eligible) {
+    assert.equal(ok.matchedProduct?.name, "Pattu Sulvar set");
+  }
+});
+
+test("buildCronFollowUpMessages handles Smart-only, Custom-only, Both (2 bubbles), and Neither cleanly", () => {
+  const eligible = {
+    eligible: true as const,
+    matchedProduct: { id: "p1", name: "Pattu Sulvar set", price: 3550 },
+    topics: ["price" as const],
+    language: "en" as const,
+    isCheckoutStage: false,
+    score: 8,
+    lastCustomerAt: Date.now() - 7 * HOUR,
+  };
+  const customTpl = "Facebook Link 👇🏻\nhttps://www.facebook.com/anrshoppingcorner\n\nInstagram Link 👇🏻\nhttps://instagram.com/anr";
+
+  // 1. Smart only -> 1 bubble
+  const smartOnly = buildCronFollowUpMessages(
+    { followup_smart_enabled: true, followup_custom_enabled: false, followup_custom_template: customTpl },
+    eligible,
+  );
+  assert.equal(smartOnly.length, 1);
+  assert.equal(smartOnly[0].source, "template");
+
+  // 2. Custom only -> 1 bubble (preserves newlines & links)
+  const customOnly = buildCronFollowUpMessages(
+    { followup_smart_enabled: false, followup_custom_enabled: true, followup_custom_template: customTpl },
+    eligible,
+  );
+  assert.equal(customOnly.length, 1);
+  assert.equal(customOnly[0].source, "custom");
+  assert.equal(customOnly[0].text, customTpl);
+
+  // 3. Both Smart + Custom -> 2 separate bubbles (Smart first, Custom second)
+  const both = buildCronFollowUpMessages(
+    { followup_smart_enabled: true, followup_custom_enabled: true, followup_custom_template: customTpl },
+    eligible,
+  );
+  assert.equal(both.length, 2);
+  assert.equal(both[0].source, "template");
+  assert.equal(both[1].source, "custom");
+  assert.equal(both[1].text, customTpl);
+
+  // 4. Neither -> 0 bubbles
+  const neither = buildCronFollowUpMessages(
+    { followup_smart_enabled: false, followup_custom_enabled: false, followup_custom_template: customTpl },
+    eligible,
+  );
+  assert.equal(neither.length, 0);
+
+  // 5. fillCustomTemplate cleans empty {customer_name} without "dear there"
+  assert.equal(
+    fillCustomTemplate("Hii dear {customer_name}! 🥰\n\n{product_name} ගන්න කැමතිද?", eligible.matchedProduct, ""),
+    "Hii dear! 🥰\n\nPattu Sulvar set ගන්න කැමතිද?",
+  );
+  assert.equal(
+    fillCustomTemplate("Hii dear {customer_name}! 🥰\n\n{product_name} ගන්න කැමතිද?", eligible.matchedProduct, "Kavindi"),
+    "Hii dear Kavindi! 🥰\n\nPattu Sulvar set ගන්න කැමතිද?",
+  );
 });
 
 

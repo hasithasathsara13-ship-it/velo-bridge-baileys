@@ -57,6 +57,17 @@ const BUYING_TOPICS = new Set<Topic>(["price", "size", "colour", "delivery", "av
 const ORDER_CREATED_MARKER = /^\[ORDER_CREATED\]/i;
 const SYS_ORDERED = "sys-ordered";
 const SYS_PRODUCT_ASKED = "sys-product-asked";
+const SYS_CANCELLED = "sys-cancelled";
+const NON_SELLABLE_SHOWCASE_NAME = /^(?:size\s*chart|poster|banner|flyer|catalogue|catalog|menu|greeting|price\s*list|delivery\s*chart)$/i;
+
+/** True for non-sellable reference images (e.g. "poster", "size chart") that must never be pitched as orders. */
+export function isNonSellableShowcaseItem(p: FollowUpProduct): boolean {
+  const cleanName = displayName(p);
+  if (!NON_SELLABLE_SHOWCASE_NAME.test(cleanName)) return false;
+  const basePrice = Number(p.price ?? 0);
+  const hasVariantPrice = Array.isArray(p.price_variants) && p.price_variants.some((v) => Number(v?.price) > 0);
+  return !(Number.isFinite(basePrice) && basePrice > 0) && !hasVariantPrice;
+}
 
 /** Build common WhatsApp / Sri Lankan stored phone variants for order matching. */
 export function buildPhoneVariants(phone: string): string[] {
@@ -103,7 +114,7 @@ export type CronOrderRow = { id?: string; status?: string | null; created_at?: s
 export type CandidateEvalResult =
   | {
       eligible: false;
-      reason: "no_chat" | "stale" | "quiet" | "recent_followup" | "ordered" | "no_interest" | "declined";
+      reason: "no_chat" | "stale" | "quiet" | "recent_followup" | "ordered" | "no_interest" | "declined" | "admin_replied";
       clearReminder: boolean;
       ensureOrderedLabel?: boolean;
     }
@@ -147,14 +158,35 @@ export function evaluateFollowUpCandidate(args: {
     persistedInterests = [],
   } = args;
   const now = args.now ?? Date.now();
-  const activeProducts = products.filter(
+
+  // Strict label gate: follow-ups ONLY go to contacts tagged with "Product Asked"
+  // and NEVER to contacts tagged "Ordered" or "Cancelled".
+  if (chatLabelIds !== undefined) {
+    const labelSet = new Set(
+      String(chatLabelIds || "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    );
+    if (labelSet.has(SYS_ORDERED) || labelSet.has(SYS_CANCELLED)) {
+      return { eligible: false, reason: "ordered", clearReminder: true };
+    }
+    if (!labelSet.has(SYS_PRODUCT_ASKED)) {
+      return { eligible: false, reason: "no_interest", clearReminder: true };
+    }
+  }
+
+  const allActiveProducts = products.filter(
     (p) => Boolean(p?.name) && p.is_active !== false && (!shopId || !p.shop_id || p.shop_id === shopId),
   );
+  const sellableProducts = allActiveProducts.filter((p) => !isNonSellableShowcaseItem(p));
+  const activeProducts = sellableProducts.length > 0 ? sellableProducts : allActiveProducts;
   if (!msgsNewestFirst.length) {
     return { eligible: false, reason: "no_chat", clearReminder: true };
   }
 
   let lastCustomerAt: number | null = null;
+  let lastAdminAt: number | null = null;
   let lastFollowUpAt: number | null =
     lastFollowupSentAt && Number.isFinite(Date.parse(lastFollowupSentAt)) ? Date.parse(lastFollowupSentAt) : null;
   let lastOrderMarkerAt: number | null = null;
@@ -163,9 +195,14 @@ export function evaluateFollowUpCandidate(args: {
     const at = Date.parse(m.created_at);
     if (!Number.isFinite(at)) continue;
     const isCustomer = m.role === "user";
+    const isAdmin = m.role === "admin";
     const content = String(m.content ?? "").trim();
     const isMetaReminder = Boolean(m.metadata && m.metadata.is_followup_reminder === true);
 
+    if (isAdmin) {
+      if (lastAdminAt === null || at > lastAdminAt) lastAdminAt = at;
+      continue;
+    }
     if (!isCustomer && (isMetaReminder || /^\[(?:interest|checkout|custom) reminder\]/i.test(content))) {
       if (lastFollowUpAt === null || at > lastFollowUpAt) lastFollowUpAt = at;
     }
@@ -185,6 +222,9 @@ export function evaluateFollowUpCandidate(args: {
   }
   if (now - lastCustomerAt < quietWindowMs) {
     return { eligible: false, reason: "quiet", clearReminder: false };
+  }
+  if (lastAdminAt !== null && lastAdminAt > lastCustomerAt) {
+    return { eligible: false, reason: "admin_replied", clearReminder: true };
   }
   if (lastFollowUpAt !== null && lastCustomerAt <= lastFollowUpAt) {
     return { eligible: false, reason: "recent_followup", clearReminder: true };
@@ -486,19 +526,40 @@ function formatVerifiedPrice(product?: FollowUpProduct | null): string {
   return min === max ? `Rs. ${min.toLocaleString()}` : `Rs. ${min.toLocaleString()} - Rs. ${max.toLocaleString()}`;
 }
 
-function fillCustomTemplate(template: string, product?: FollowUpProduct | null, customerName: string = ""): string {
-  if (/{product_name}/i.test(template) && !product?.name) {
+export function fillCustomTemplate(template: string, product?: FollowUpProduct | null, customerName: string = ""): string {
+  const rawTemplate = String(template ?? "").trim();
+  if (!rawTemplate) return "";
+  if (/{product_name}/i.test(rawTemplate) && !product?.name) {
     return "";
   }
   const verifiedPrice = formatVerifiedPrice(product);
-  if (/{price}/i.test(template) && !verifiedPrice) {
+  if (/{price}/i.test(rawTemplate) && !verifiedPrice) {
     return "";
   }
-  return template
-    .replace(/{product_name}/gi, product?.name || "")
-    .replace(/{customer_name}/gi, customerName || "there")
-    .replace(/{price}/gi, verifiedPrice)
-    .replace(/\s+/g, " ")
+  const cleanName = String(customerName ?? "").trim();
+  const safeCustomerName =
+    cleanName && !/^\+?\d[\d\s-]{5,}$/.test(cleanName) && cleanName.toLowerCase() !== "there"
+      ? cleanName
+      : "";
+
+  let filled = rawTemplate
+    .replace(/\r\n?/g, "\n")
+    .replace(/{product_name}/gi, product ? displayName(product) : "")
+    .replace(/{price}/gi, verifiedPrice);
+
+  if (safeCustomerName) {
+    filled = filled.replace(/{customer_name}/gi, safeCustomerName);
+  } else {
+    filled = filled
+      .replace(/[ \t]*{customer_name}[ \t]*([!?,.;:])/gi, "$1")
+      .replace(/{customer_name}/gi, "");
+  }
+
+  return filled
+    .split("\n")
+    .map((line) => line.replace(/[ \t]{2,}/g, " ").trim())
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
     .trim();
 }
 
@@ -570,6 +631,8 @@ interface QualifiedCandidate {
   productName: string | null;
   reminderKind: string | null;
   chatLabelIds: string | null;
+  customerName: string;
+  lastFollowupSentAt: string | null;
 }
 
 /**
@@ -586,6 +649,7 @@ export function buildCronFollowUpMessages(
     followup_custom_template?: string | null;
   },
   evalResult: Extract<CandidateEvalResult, { eligible: true }>,
+  customerName: string = "",
 ): FollowUpPlannedMessage[] {
   const { matchedProduct, topics, language, isCheckoutStage } = evalResult;
   const out: FollowUpPlannedMessage[] = [];
@@ -609,7 +673,7 @@ export function buildCronFollowUpMessages(
   }
 
   if (customEnabled && biz.followup_custom_template) {
-    const customText = fillCustomTemplate(biz.followup_custom_template, matchedProduct).trim();
+    const customText = fillCustomTemplate(biz.followup_custom_template, matchedProduct, customerName).trim();
     if (customText && !out.some((m) => m.text === customText)) {
       out.push({
         text: customText,
@@ -660,8 +724,13 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
     const shopId = biz.id;
     const session = getSession(shopId);
 
-    // Only process shops whose WhatsApp session is connected
+    // Only process shops whose WhatsApp session is connected AND at least one follow-up mode is enabled
     if (!session || session.getInfo().status !== "connected") {
+      continue;
+    }
+    const shopSmartEnabled = biz.followup_smart_enabled !== false;
+    const shopCustomEnabled = Boolean(biz.followup_custom_enabled && biz.followup_custom_template?.trim());
+    if (!shopSmartEnabled && !shopCustomEnabled) {
       continue;
     }
 
@@ -748,7 +817,7 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
     // 5. Fetch Candidates Due for this shop (fetch up to 60 to evaluate and pick the best)
     const { data: candidates, error: cErr } = await sb
       .from("customers")
-      .select("id, phone_number, checkout_reminder_at, reminder_kind, chat_label_ids")
+      .select("id, phone_number, checkout_reminder_at, reminder_kind, chat_label_ids, wa_push_name, last_followup_sent_at")
       .eq("shop_id", shopId)
       .eq("bot_active", true)
       .or("checkout_reminder_sent.eq.false,checkout_reminder_sent.is.null")
@@ -794,13 +863,20 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
       );
     };
 
-    const buildLeadMessages = (evalResult: Extract<CandidateEvalResult, { eligible: true }>): FollowUpPlannedMessage[] =>
-      buildCronFollowUpMessages(biz, evalResult);
+    const buildLeadMessages = (
+      evalResult: Extract<CandidateEvalResult, { eligible: true }>,
+      customerName: string = "",
+    ): FollowUpPlannedMessage[] => buildCronFollowUpMessages(biz, evalResult, customerName);
 
     for (const c of candidates) {
       try {
         const phone = c.phone_number;
         const phoneVariants = buildPhoneVariants(phone);
+        const custMeta = c as {
+          chat_label_ids?: string | null;
+          wa_push_name?: string | null;
+          last_followup_sent_at?: string | null;
+        };
 
         const [rawMsgs, { data: recentOrdersRaw }] = await Promise.all([
           loadCandidateMsgs(phoneVariants),
@@ -819,8 +895,9 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
           products,
           quietWindowMs,
           reminderKind: c.reminder_kind,
-          chatLabelIds: (c as { chat_label_ids?: string | null }).chat_label_ids ?? null,
+          chatLabelIds: custMeta.chat_label_ids ?? "",
           shopId,
+          lastFollowupSentAt: custMeta.last_followup_sent_at ?? null,
           persistedInterests: gatherPersisted(phoneVariants),
           now,
         });
@@ -833,9 +910,7 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
               reminder_kind: null,
             };
             if (evaluation.ensureOrderedLabel) {
-              patch.chat_label_ids = applyOrderedLabelString(
-                (c as { chat_label_ids?: string | null }).chat_label_ids
-              );
+              patch.chat_label_ids = applyOrderedLabelString(custMeta.chat_label_ids);
             }
             await sb.from("customers").update(patch).eq("id", c.id);
             totalSkipped++;
@@ -843,7 +918,8 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
           continue;
         }
 
-        const builtMessages = buildLeadMessages(evaluation);
+        const customerName = String(custMeta.wa_push_name ?? "").trim();
+        const builtMessages = buildLeadMessages(evaluation, customerName);
         if (builtMessages.length === 0) {
           continue;
         }
@@ -857,7 +933,9 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
           productId: evaluation.matchedProduct?.id ?? null,
           productName: evaluation.matchedProduct?.name ?? null,
           reminderKind: c.reminder_kind ?? null,
-          chatLabelIds: (c as { chat_label_ids?: string | null }).chat_label_ids ?? null,
+          chatLabelIds: custMeta.chat_label_ids ?? "",
+          customerName,
+          lastFollowupSentAt: custMeta.last_followup_sent_at ?? null,
         });
       } catch (err: unknown) {
         console.warn(`[followup-cron] Failed to evaluate customer ${c.id}:`, (err as Error)?.message || err);
@@ -887,7 +965,7 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
             .limit(10),
           sb
             .from("customers")
-            .select("checkout_reminder_sent, chat_label_ids")
+            .select("checkout_reminder_sent, chat_label_ids, wa_push_name, last_followup_sent_at")
             .eq("id", lead.candidateId)
             .maybeSingle(),
         ]);
@@ -896,14 +974,21 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
           continue;
         }
 
+        const freshCustMeta = freshCust as {
+          chat_label_ids?: string | null;
+          wa_push_name?: string | null;
+          last_followup_sent_at?: string | null;
+        };
+
         const freshEval = evaluateFollowUpCandidate({
           msgsNewestFirst: freshMsgs,
           ordersNewestFirst: (freshOrders ?? []) as CronOrderRow[],
           products,
           quietWindowMs,
           reminderKind: lead.reminderKind,
-          chatLabelIds: (freshCust as { chat_label_ids?: string | null }).chat_label_ids ?? lead.chatLabelIds,
+          chatLabelIds: freshCustMeta.chat_label_ids ?? "",
           shopId,
+          lastFollowupSentAt: freshCustMeta.last_followup_sent_at ?? lead.lastFollowupSentAt,
           persistedInterests: gatherPersisted(phoneVariants),
           now: Date.now(),
         });
@@ -917,7 +1002,7 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
             };
             if (freshEval.ensureOrderedLabel) {
               patch.chat_label_ids = applyOrderedLabelString(
-                (freshCust as { chat_label_ids?: string | null }).chat_label_ids ?? lead.chatLabelIds,
+                freshCustMeta.chat_label_ids ?? lead.chatLabelIds,
               );
             }
             await sb.from("customers").update(patch).eq("id", lead.candidateId);
@@ -929,9 +1014,10 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
         let finalMessages = lead.messages;
         let finalProductId = lead.productId;
         let finalProductName = lead.productName;
+        const freshCustomerName = String(freshCustMeta.wa_push_name ?? lead.customerName ?? "").trim();
 
         if ((freshEval.matchedProduct?.name ?? null) !== lead.productName || (freshEval.matchedProduct?.id ?? null) !== lead.productId) {
-          const rebuilt = buildLeadMessages(freshEval);
+          const rebuilt = buildLeadMessages(freshEval, freshCustomerName);
           if (rebuilt.length === 0) continue;
           finalMessages = rebuilt;
           finalProductId = freshEval.matchedProduct?.id ?? null;

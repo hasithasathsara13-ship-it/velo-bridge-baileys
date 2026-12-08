@@ -536,9 +536,12 @@ export function fillCustomTemplate(template: string, product?: FollowUpProduct |
   if (/{price}/i.test(rawTemplate) && !verifiedPrice) {
     return "";
   }
-  const cleanName = String(customerName ?? "").trim();
+  const cleanName = String(customerName ?? "")
+    .replace(/[\p{Extended_Pictographic}\u200d\ufe0f]/gu, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
   const safeCustomerName =
-    cleanName && !/^\+?\d[\d\s-]{5,}$/.test(cleanName) && cleanName.toLowerCase() !== "there"
+    cleanName && /\p{L}{2,}/u.test(cleanName) && !/^\+?\d[\d\s-]{5,}$/.test(cleanName) && cleanName.toLowerCase() !== "there"
       ? cleanName
       : "";
 

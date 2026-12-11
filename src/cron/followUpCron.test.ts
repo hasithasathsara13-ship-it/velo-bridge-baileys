@@ -4,6 +4,7 @@ import {
   applyOrderedLabelString,
   buildCronFollowUpMessages,
   buildPhoneVariants,
+  countUniqueFollowUpCustomers,
   evaluateFollowUpCandidate,
   fillCustomTemplate,
   isNonSellableShowcaseItem,
@@ -386,6 +387,30 @@ test("buildCronFollowUpMessages handles Smart-only, Custom-only, Both (2 bubbles
   assert.equal(
     fillCustomTemplate("Hii dear {customer_name}! 🥰\n\n{product_name} ගන්න කැමතිද?", eligible.matchedProduct, "Kavindi"),
     "Hii dear Kavindi! 🥰\n\nPattu Sulvar set ගන්න කැමතිද?",
+  );
+});
+
+test("countUniqueFollowUpCustomers counts Smart + Custom pair to same customer as 1 (up to 30 unique customers)", () => {
+  // 15 customers each receiving 2 messages (Smart + Custom = 30 rows) must count as 15, NOT 30
+  const rows: Array<{ phone_number: string }> = [];
+  for (let i = 1; i <= 15; i++) {
+    const num = `947710000${String(i).padStart(2, "0")}`;
+    rows.push({ phone_number: num });
+    rows.push({ phone_number: num });
+  }
+  assert.equal(rows.length, 30);
+  assert.equal(countUniqueFollowUpCustomers(rows), 15);
+
+  // Also normalizes 07x / +947x / 947x@s.whatsapp.net to the same customer
+  assert.equal(
+    countUniqueFollowUpCustomers([
+      { phone_number: "94771234567" },
+      { phone_number: "0771234567" },
+      { phone_number: "+94771234567" },
+      { phone_number: "94771234567@s.whatsapp.net" },
+      { phone_number: "94769999999" },
+    ]),
+    2,
   );
 });
 

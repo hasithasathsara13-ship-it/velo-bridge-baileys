@@ -91,6 +91,29 @@ export function buildPhoneVariants(phone: string): string[] {
   return Array.from(out).filter(Boolean);
 }
 
+/**
+ * Count unique customers contacted by follow-ups today so a Smart + Custom pair
+ * (2 message rows to the same phone) counts as 1 customer, allowing up to 30 unique
+ * customers per day.
+ */
+export function countUniqueFollowUpCustomers(
+  rows: Array<{ phone_number?: string | null }>,
+): number {
+  const unique = new Set<string>();
+  for (const row of rows) {
+    const raw = String(row?.phone_number ?? "").trim();
+    if (!raw) continue;
+    const withoutJid = raw.replace(/@.*/g, "").trim();
+    const digits = withoutJid.replace(/\D/g, "");
+    const key =
+      digits.startsWith("0") && digits.length === 10
+        ? `94${digits.slice(1)}`
+        : digits || withoutJid.toLowerCase();
+    if (key) unique.add(key);
+  }
+  return unique.size;
+}
+
 /** Ensure Ordered supersedes Product Asked inside comma-separated chat_label_ids. */
 export function applyOrderedLabelString(rawLabels: string | null | undefined): string {
   const current = String(rawLabels || "")
@@ -737,40 +760,44 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
       continue;
     }
 
-    // 3. Daily Cap: strictly at most 30 messages per day per shop (resets at 9:00 AM today)
+    // 3. Daily Cap: strictly at most 30 UNIQUE CUSTOMERS per day per shop (resets at 9:00 AM today).
+    //    When both Smart + Custom follow-ups are enabled, both bubbles to the same customer count as 1.
     const MAX_DAILY_FOLLOWUPS = 30;
     const windowStart = getTodayWindowStart();
     let sentToday = 0;
     try {
       const { data: recentMeta, error: metaErr } = await sb
         .from("messages")
-        .select("id")
+        .select("phone_number")
         .eq("shop_id", shopId)
         .eq("role", "model")
         .or("content.like.[% reminder]%,metadata->>is_followup_reminder.eq.true")
         .gte("created_at", windowStart)
-        .limit(35);
+        .limit(120);
       if (!metaErr && recentMeta) {
-        sentToday = recentMeta.length;
+        sentToday = countUniqueFollowUpCustomers(recentMeta as Array<{ phone_number?: string | null }>);
       } else {
         const [{ data: recentLegacy }, { data: recentCust }] = await Promise.all([
           sb
             .from("messages")
-            .select("id")
+            .select("phone_number")
             .eq("shop_id", shopId)
             .eq("role", "model")
             .like("content", "[% reminder]%")
             .gte("created_at", windowStart)
-            .limit(35),
+            .limit(120),
           sb
             .from("customers")
-            .select("id")
+            .select("phone_number")
             .eq("shop_id", shopId)
             .eq("checkout_reminder_sent", true)
             .gte("checkout_reminder_at", windowStart)
-            .limit(35),
+            .limit(60),
         ]);
-        sentToday = Math.max(recentLegacy?.length ?? 0, recentCust?.length ?? 0);
+        sentToday = Math.max(
+          countUniqueFollowUpCustomers((recentLegacy ?? []) as Array<{ phone_number?: string | null }>),
+          countUniqueFollowUpCustomers((recentCust ?? []) as Array<{ phone_number?: string | null }>),
+        );
       }
     } catch {
       sentToday = 0;

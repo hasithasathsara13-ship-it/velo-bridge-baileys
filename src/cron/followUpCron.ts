@@ -26,10 +26,88 @@ export type FollowUpProduct = {
   shop_id?: string | null;
   name: string;
   price?: number | null;
-  price_variants?: { label: string; price: number }[] | null;
+  price_variants?: Array<{
+    label: string;
+    price: number;
+    image_url?: string | null;
+    is_unlimited_stock?: boolean | null;
+    stock_count?: number | null;
+  }> | null;
   description?: string | null;
+  images?: unknown;
+  image_url?: unknown;
   is_active?: boolean | null;
+  is_unlimited_stock?: boolean | null;
+  stock_count?: number | null;
 };
+
+type CronRichMediaSettings = {
+  followup_media_mode: "text_only" | "fixed_product" | "smart_ai";
+  followup_fixed_product_id: string | null;
+  followup_cross_sell_enabled: boolean;
+  followup_excluded_product_ids: string[];
+};
+
+function parseCronRichMediaSettings(row: Record<string, unknown>): CronRichMediaSettings {
+  let tmplFallback: Record<string, unknown> | null = null;
+  if (typeof row.delivery_message_template === "string") {
+    const raw = row.delivery_message_template.trim();
+    if (raw.startsWith("{") && raw.endsWith("}")) {
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          tmplFallback = parsed as Record<string, unknown>;
+        }
+      } catch {
+        /* ignore malformed JSON */
+      }
+    }
+  }
+  const rawMode = String(row.followup_media_mode ?? tmplFallback?.followup_media_mode ?? "text_only")
+    .trim()
+    .toLowerCase();
+  const mode: CronRichMediaSettings["followup_media_mode"] =
+    rawMode === "smart_ai" || rawMode === "smart"
+      ? "smart_ai"
+      : rawMode === "fixed_product" || rawMode === "fixed"
+        ? "fixed_product"
+        : "text_only";
+  const fixedId = String(row.followup_fixed_product_id ?? tmplFallback?.followup_fixed_product_id ?? "").trim() || null;
+  const rawCrossSell =
+    row.followup_cross_sell_enabled !== undefined && row.followup_cross_sell_enabled !== null
+      ? row.followup_cross_sell_enabled
+      : tmplFallback?.followup_cross_sell_enabled;
+  const rawExcl = row.followup_excluded_product_ids ?? tmplFallback?.followup_excluded_product_ids;
+  const excluded = Array.isArray(rawExcl)
+    ? rawExcl.map((v) => String(v ?? "").trim()).filter(Boolean)
+    : [];
+  return {
+    followup_media_mode: mode,
+    followup_fixed_product_id: fixedId,
+    followup_cross_sell_enabled: rawCrossSell === undefined || rawCrossSell === null ? true : Boolean(rawCrossSell),
+    followup_excluded_product_ids: excluded,
+  };
+}
+
+function extractHeroImageUrl(product?: FollowUpProduct | null): string | null {
+  if (!product) return null;
+  const valid = (v: unknown): v is string => typeof v === "string" && /^https?:\/\/\S+$/i.test(v.trim());
+  if (Array.isArray(product.images)) {
+    for (const entry of product.images) {
+      if (valid(entry)) return entry.trim();
+      if (entry && typeof entry === "object" && valid((entry as { url?: unknown }).url)) {
+        return String((entry as { url: string }).url).trim();
+      }
+    }
+  }
+  if (valid(product.image_url)) return product.image_url.trim();
+  if (Array.isArray(product.price_variants)) {
+    for (const v of product.price_variants) {
+      if (valid(v?.image_url)) return v.image_url.trim();
+    }
+  }
+  return null;
+}
 
 export type Topic = "price" | "photos" | "size" | "colour" | "delivery" | "availability" | "details";
 export type FollowUpLanguage = "si" | "ta" | "singlish" | "en";
@@ -58,7 +136,7 @@ const ORDER_CREATED_MARKER = /^\[ORDER_CREATED\]/i;
 const SYS_ORDERED = "sys-ordered";
 const SYS_PRODUCT_ASKED = "sys-product-asked";
 const SYS_CANCELLED = "sys-cancelled";
-const NON_SELLABLE_SHOWCASE_NAME = /^(?:size\s*chart|poster|banner|flyer|catalogue|catalog|menu|greeting|price\s*list|delivery\s*chart)$/i;
+const NON_SELLABLE_SHOWCASE_NAME = /^(?:size\s*chart|poster|banner|flyer|catalogue|catalog|menu|greeting|price\s*list|delivery\s*chart|customer\s*feedback|feedback|reviews?)$/i;
 
 /** True for non-sellable reference images (e.g. "poster", "size chart") that must never be pitched as orders. */
 export function isNonSellableShowcaseItem(p: FollowUpProduct): boolean {
@@ -643,8 +721,79 @@ export function calculateLeadScore(
 
 export interface FollowUpPlannedMessage {
   text: string;
+  imageUrl?: string | null;
   kind: "checkout" | "interest" | "custom";
-  source: "custom" | "template";
+  source: "custom" | "template" | "ai";
+  strategy?: string;
+  productId?: string | null;
+  productName?: string | null;
+}
+
+/**
+ * Ask the frontend's shared Gemini Smart AI follow-up planner for rich-media messages.
+ * Fails open to `null` so the bridge always falls back cleanly to local templates.
+ */
+async function requestAiFollowUpPlanFromFrontend(args: {
+  shopId: string;
+  phone: string;
+  customerName: string;
+  chatLabelIds: string;
+  lastFollowupSentAt: string | null;
+  reminderKind: string | null;
+}): Promise<FollowUpPlannedMessage[] | null> {
+  const frontendUrl = process.env.FRONTEND_URL?.trim()?.replace(/\/+$/, "");
+  if (!frontendUrl) return null;
+  const bridgeSecret = process.env.BRIDGE_SECRET?.trim() || process.env.BAILEYS_BRIDGE_SECRET?.trim() || "velo-bridge-dev-secret";
+  try {
+    const res = await fetch(`${frontendUrl}/api/followup/plan`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-bridge-secret": bridgeSecret,
+      },
+      body: JSON.stringify({
+        shop_id: args.shopId,
+        phone_number: args.phone,
+        customer_name: args.customerName,
+        chat_label_ids: args.chatLabelIds,
+        last_followup_sent_at: args.lastFollowupSentAt,
+        reminder_kind: args.reminderKind,
+      }),
+      signal: AbortSignal.timeout(25_000),
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as {
+      ok?: boolean;
+      eligible?: boolean;
+      messages?: Array<{
+        text?: string;
+        imageUrl?: string | null;
+        kind?: "checkout" | "interest" | "custom";
+        source?: "custom" | "template" | "ai";
+        strategy?: string;
+        productId?: string | null;
+        productName?: string | null;
+      }>;
+    };
+    if (!data?.ok || !Array.isArray(data.messages) || data.messages.length === 0) {
+      return null;
+    }
+    const planned: FollowUpPlannedMessage[] = data.messages
+      .map((m) => ({
+        text: String(m.text ?? "").trim(),
+        imageUrl: typeof m.imageUrl === "string" && /^https?:\/\/\S+$/i.test(m.imageUrl.trim()) ? m.imageUrl.trim() : null,
+        kind: m.kind === "checkout" || m.kind === "custom" ? m.kind : ("interest" as const),
+        source: m.source === "ai" || m.source === "custom" ? m.source : ("template" as const),
+        strategy: m.strategy,
+        productId: m.productId ?? null,
+        productName: m.productName ?? null,
+      }))
+      .filter((m) => m.text.length > 0);
+    return planned.length > 0 ? planned : null;
+  } catch (err) {
+    console.warn("[followup-cron] AI plan request failed, using local fallback:", (err as Error)?.message || err);
+    return null;
+  }
 }
 
 interface QualifiedCandidate {
@@ -673,14 +822,38 @@ export function buildCronFollowUpMessages(
     followup_smart_enabled?: boolean | null;
     followup_custom_enabled?: boolean | null;
     followup_custom_template?: string | null;
+    delivery_message_template?: string | null;
+    followup_media_mode?: string | null;
+    followup_fixed_product_id?: string | null;
+    followup_cross_sell_enabled?: boolean | null;
+    followup_excluded_product_ids?: unknown;
   },
   evalResult: Extract<CandidateEvalResult, { eligible: true }>,
   customerName: string = "",
+  catalogProducts: FollowUpProduct[] = [],
 ): FollowUpPlannedMessage[] {
   const { matchedProduct, topics, language, isCheckoutStage } = evalResult;
   const out: FollowUpPlannedMessage[] = [];
   const smartEnabled = biz.followup_smart_enabled !== false;
   const customEnabled = Boolean(biz.followup_custom_enabled && biz.followup_custom_template?.trim());
+  const mediaSettings = parseCronRichMediaSettings(biz as Record<string, unknown>);
+  const excludedSet = new Set(mediaSettings.followup_excluded_product_ids);
+
+  const fixedProduct =
+    mediaSettings.followup_media_mode === "fixed_product" && mediaSettings.followup_fixed_product_id
+      ? catalogProducts.find(
+          (p) => p.id === mediaSettings.followup_fixed_product_id && !excludedSet.has(String(p.id ?? "")),
+        ) ?? null
+      : null;
+
+  const fallbackMediaProduct =
+    mediaSettings.followup_media_mode === "text_only"
+      ? null
+      : fixedProduct ??
+        (matchedProduct && (!matchedProduct.id || !excludedSet.has(String(matchedProduct.id)))
+          ? matchedProduct
+          : null);
+  const fallbackImageUrl = extractHeroImageUrl(fallbackMediaProduct);
 
   if (smartEnabled) {
     const smartText = templateFollowUp(
@@ -692,8 +865,16 @@ export function buildCronFollowUpMessages(
     if (smartText) {
       out.push({
         text: smartText,
+        imageUrl: fallbackImageUrl,
         kind: isCheckoutStage ? "checkout" : "interest",
         source: "template",
+        strategy: fallbackImageUrl
+          ? mediaSettings.followup_media_mode === "fixed_product" && fixedProduct
+            ? "fixed_product"
+            : "same_product"
+          : "text_only",
+        productId: (fallbackMediaProduct ?? matchedProduct)?.id ?? null,
+        productName: (fallbackMediaProduct ?? matchedProduct)?.name ?? null,
       });
     }
   }
@@ -701,10 +882,19 @@ export function buildCronFollowUpMessages(
   if (customEnabled && biz.followup_custom_template) {
     const customText = fillCustomTemplate(biz.followup_custom_template, matchedProduct, customerName).trim();
     if (customText && !out.some((m) => m.text === customText)) {
+      const attachCustomImg = !out.some((m) => Boolean(m.imageUrl)) ? fallbackImageUrl : null;
       out.push({
         text: customText,
+        imageUrl: attachCustomImg,
         kind: "custom",
         source: "custom",
+        strategy: attachCustomImg
+          ? mediaSettings.followup_media_mode === "fixed_product" && fixedProduct
+            ? "fixed_product"
+            : "same_product"
+          : "text_only",
+        productId: (attachCustomImg ? fallbackMediaProduct : matchedProduct)?.id ?? null,
+        productName: (attachCustomImg ? fallbackMediaProduct : matchedProduct)?.name ?? null,
       });
     }
   }
@@ -730,10 +920,10 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
 
   console.log("[followup-cron] 🚀 Starting 24/7 follow-up check...");
 
-  // 2. Load active businesses connected via whatsapp_web
+  // 2. Load active businesses connected via whatsapp_web (select * so rich media columns & delivery_message_template fallback both work)
   const { data: businesses, error: bizErr } = await sb
     .from("businesses")
-    .select("id, business_name, brand_voice, bot_enabled, connection_mode, followup_custom_enabled, followup_custom_template, followup_smart_enabled, followup_wait_hours, followup_max_per_day")
+    .select("*")
     .eq("bot_enabled", true)
     .eq("connection_mode", "whatsapp_web");
 
@@ -814,10 +1004,10 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
     const waitHours = [4, 6, 12].includes(Number(biz.followup_wait_hours)) ? Number(biz.followup_wait_hours) : 4;
     const quietWindowMs = waitHours * 3_600_000;
 
-    // 4. Fetch Products for catalog matching (strictly scoped to this shop & active)
+    // 4. Fetch Products for catalog matching & hero photo selection (strictly scoped to this shop & active)
     const { data: productsRaw } = await sb
       .from("products")
-      .select("id, shop_id, name, price, price_variants, description, is_active")
+      .select("id, shop_id, name, price, price_variants, description, images, is_active, is_unlimited_stock, stock_count")
       .eq("shop_id", shopId)
       .eq("is_active", true);
     const products: FollowUpProduct[] = ((productsRaw ?? []) as FollowUpProduct[]).filter(
@@ -896,7 +1086,7 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
     const buildLeadMessages = (
       evalResult: Extract<CandidateEvalResult, { eligible: true }>,
       customerName: string = "",
-    ): FollowUpPlannedMessage[] => buildCronFollowUpMessages(biz, evalResult, customerName);
+    ): FollowUpPlannedMessage[] => buildCronFollowUpMessages(biz, evalResult, customerName, products);
 
     for (const c of candidates) {
       try {
@@ -1054,6 +1244,28 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
           finalProductName = freshEval.matchedProduct?.name ?? null;
         }
 
+        // Upgrade selected leads with the frontend's shared Gemini Smart AI Rich Media planner
+        // (supports all 4 AI strategies: Checkout->Same Product, Browsed->Cross-Sell, Price Drop-Off->Budget Alternative, Single-Product->Same Product).
+        const mediaSettings = parseCronRichMediaSettings(biz as Record<string, unknown>);
+        if (shopSmartEnabled || mediaSettings.followup_media_mode !== "text_only") {
+          const aiPlanned = await requestAiFollowUpPlanFromFrontend({
+            shopId,
+            phone: lead.phone,
+            customerName: freshCustomerName,
+            chatLabelIds: freshCustMeta.chat_label_ids ?? lead.chatLabelIds ?? "",
+            lastFollowupSentAt: freshCustMeta.last_followup_sent_at ?? lead.lastFollowupSentAt,
+            reminderKind: lead.reminderKind,
+          });
+          if (aiPlanned && aiPlanned.length > 0) {
+            finalMessages = aiPlanned;
+            const primaryWithProduct = aiPlanned.find((m) => m.productId || m.productName);
+            if (primaryWithProduct) {
+              finalProductId = primaryWithProduct.productId ?? finalProductId;
+              finalProductName = primaryWithProduct.productName ?? finalProductName;
+            }
+          }
+        }
+
         // Atomic conditional claim so concurrent cron runners cannot double-send
         const { data: claimed } = await sb
           .from("customers")
@@ -1068,41 +1280,54 @@ export async function runFollowUpJob(): Promise<{ examined: number; queued: numb
         }
 
         try {
-          // Queue ALL messages for this lead (Smart + Custom when both enabled)
-          // into ONE anti-ban proactive slot so they deliver as separate WhatsApp
-          // messages without triggering the 24h duplicate guard on message #2.
+          // Queue ALL messages for this lead (captioned hero photo + optional custom bubble)
+          // into ONE anti-ban proactive slot so they deliver cleanly without tripping the 24h guard.
           await session.queueProactive(
             lead.phone,
-            finalMessages.map((m) => m.text),
+            finalMessages.map((m) => ({ text: m.text, imageUrl: m.imageUrl ?? null })),
           );
         } catch (queueErr) {
           await sb.from("customers").update({ checkout_reminder_sent: false }).eq("id", lead.candidateId);
           throw queueErr;
         }
 
-        // Record each follow-up message in the messages table WITHOUT exposing internal markers
+        // Record each follow-up message (and attached hero image URL for Inbox display) in messages table
         for (const msg of finalMessages) {
           const metadata = {
             is_followup_reminder: true,
             reminder_kind: msg.kind,
             source: msg.source,
-            product_id: finalProductId,
-            product_name: finalProductName,
+            strategy: msg.strategy ?? "text_only",
+            product_id: msg.productId ?? finalProductId,
+            product_name: msg.productName ?? finalProductName,
+            image_url: msg.imageUrl ?? null,
           };
-          const { error: msgErr } = await sb.from("messages").insert({
+          const rowsToInsert: Array<Record<string, unknown>> = [];
+          if (msg.imageUrl && /^https?:\/\/\S+$/i.test(msg.imageUrl)) {
+            rowsToInsert.push({
+              shop_id: shopId,
+              phone_number: lead.phone,
+              role: "model",
+              content: msg.imageUrl,
+              metadata: { ...metadata, is_followup_media: true },
+            });
+          }
+          rowsToInsert.push({
             shop_id: shopId,
             phone_number: lead.phone,
             role: "model",
             content: msg.text,
             metadata,
           });
+          const { error: msgErr } = await sb.from("messages").insert(rowsToInsert);
           if (msgErr && /metadata|PGRST204|42703/i.test(msgErr.message)) {
-            await sb.from("messages").insert({
-              shop_id: shopId,
-              phone_number: lead.phone,
-              role: "model",
-              content: msg.text,
-            });
+            const fallbackRows = rowsToInsert.map(({ shop_id, phone_number, role, content }) => ({
+              shop_id,
+              phone_number,
+              role,
+              content,
+            }));
+            await sb.from("messages").insert(fallbackRows);
           }
         }
 

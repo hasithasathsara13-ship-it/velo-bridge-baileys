@@ -417,7 +417,7 @@ export class Session {
   private fatalStrikes = 0;
   // Last inbound message key per customer so we can mark it read before replying.
   private lastInboundKey = new Map<string, { key: WAMessageKey; at: number }>();
-  private proactiveQueue: Array<{ phone: string; texts: string[] }> = [];
+  private proactiveQueue: Array<{ phone: string; items: Array<{ text: string; imageUrl?: string | null }> }> = [];
   private proactiveDraining = false;
   private proactiveTimer: ReturnType<typeof setTimeout> | null = null;
   private proactiveWake: (() => void) | null = null;
@@ -2574,19 +2574,32 @@ export class Session {
   }
 
   /**
-   * Accept one or more proactive texts (e.g. Smart + Custom follow-up pair) for
+   * Accept one or more proactive messages (text or captioned hero photo) for
    * slow, guarded delivery as separate WhatsApp bubbles counted as ONE proactive
    * contact against the 24h anti-ban window. Throws SendBlockedError (check
    * `.permanent`) when it must not be sent. Resolves as soon as it is queued.
    */
-  async queueProactive(phone: string, textOrTexts: string | string[]): Promise<{ queued: true; position: number }> {
+  async queueProactive(
+    phone: string,
+    payload: string | string[] | Array<{ text: string; imageUrl?: string | null }>,
+  ): Promise<{ queued: true; position: number }> {
     const digits = phone.replace(/\D/g, "");
     if (!digits) throw new Error("Invalid phone number");
-    const texts = (Array.isArray(textOrTexts) ? textOrTexts : [textOrTexts])
-      .map((t) => String(t ?? "").trim())
-      .filter(Boolean)
+    const rawList = Array.isArray(payload) ? payload : [payload];
+    const items = rawList
+      .map((entry) => {
+        if (typeof entry === "string") {
+          return { text: entry.trim(), imageUrl: null as string | null };
+        }
+        const rawImg = String(entry?.imageUrl ?? "").trim();
+        return {
+          text: String(entry?.text ?? "").trim(),
+          imageUrl: /^https?:\/\/\S+$/i.test(rawImg) ? rawImg : null,
+        };
+      })
+      .filter((item) => item.text.length > 0)
       .slice(0, 3);
-    if (texts.length === 0) throw new Error("Empty proactive message");
+    if (items.length === 0) throw new Error("Empty proactive message");
     if (AB.enabled) {
       await this.lastInboundFor(digits);
       this.guard.checkProactive(digits, this.proactiveQueue.length);
@@ -2594,7 +2607,7 @@ export class Session {
         throw new SendBlockedError("duplicate", "Already queued for this customer", undefined, true);
       }
     }
-    this.proactiveQueue.push({ phone: digits, texts });
+    this.proactiveQueue.push({ phone: digits, items });
     void this.drainProactive();
     return { queued: true, position: this.proactiveQueue.length };
   }
@@ -2647,14 +2660,33 @@ export class Session {
         }
         try {
           let sentAny = false;
-          for (let idx = 0; idx < item.texts.length; idx++) {
+          for (let idx = 0; idx < item.items.length; idx++) {
             if (this.stopped) break;
             if (idx > 0) {
               // Natural human pause between Bubble 1 (e.g. Smart) and Bubble 2 (e.g. Custom)
               await this.proactiveSleep(2_000 + Math.random() * 1_500);
               if (this.stopped) break;
             }
-            await this.sendText(item.phone, item.texts[idx], true, { maxWaitMs: DEFAULT_SEND_WAIT_MS });
+            const entry = item.items[idx];
+            if (entry.imageUrl) {
+              try {
+                await this.sendImage(
+                  item.phone,
+                  entry.imageUrl,
+                  entry.text.slice(0, 1000),
+                  true,
+                  { maxWaitMs: DEFAULT_SEND_WAIT_MS },
+                );
+              } catch (imgErr) {
+                console.warn(
+                  `[session ${this.info.shopId}] follow-up image failed for ${item.phone}, falling back to text:`,
+                  (imgErr as Error)?.message || imgErr,
+                );
+                await this.sendText(item.phone, entry.text, true, { maxWaitMs: DEFAULT_SEND_WAIT_MS });
+              }
+            } else {
+              await this.sendText(item.phone, entry.text, true, { maxWaitMs: DEFAULT_SEND_WAIT_MS });
+            }
             sentAny = true;
           }
           if (sentAny) {

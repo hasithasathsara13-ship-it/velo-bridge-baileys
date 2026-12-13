@@ -30,13 +30,28 @@ function respondSendError(res: Response, err: unknown, label: string, fallback: 
  * Body: { shop_id, phone_number, message }
  */
 messageRouter.post("/send-text", async (req: Request, res: Response) => {
-  const { shop_id, phone_number, message, messages, kind } = req.body as {
-    shop_id?: string; phone_number?: string; message?: string; messages?: string[]; kind?: string;
+  const { shop_id, phone_number, message, messages, items, kind } = req.body as {
+    shop_id?: string;
+    phone_number?: string;
+    message?: string;
+    messages?: string[];
+    items?: Array<{ text?: string; image_url?: string | null; imageUrl?: string | null }>;
+    kind?: string;
   };
+  const proactiveItems = Array.isArray(items)
+    ? items
+        .map((it) => ({
+          text: String(it?.text ?? "").trim(),
+          imageUrl: String(it?.image_url ?? it?.imageUrl ?? "").trim() || null,
+        }))
+        .filter((it) => it.text.length > 0)
+    : [];
   const proactiveTexts = Array.isArray(messages)
     ? messages.map((m) => String(m ?? "").trim()).filter(Boolean)
     : [];
-  const hasPayload = Boolean(message) || (kind === "proactive" && proactiveTexts.length > 0);
+  const hasPayload =
+    Boolean(message) ||
+    (kind === "proactive" && (proactiveItems.length > 0 || proactiveTexts.length > 0));
   if (!shop_id || !phone_number || !hasPayload) {
     return res.status(400).json({ error: "Missing shop_id, phone_number, or message" });
   }
@@ -48,10 +63,15 @@ messageRouter.post("/send-text", async (req: Request, res: Response) => {
 
   try {
     // kind=proactive: a follow-up that is not an answer to a customer message
-    // (e.g. a reminder). Supports 1 or more separate bubbles (`messages[]`) sent
-    // under ONE anti-ban proactive slot (so Smart + Custom both deliver cleanly).
+    // (e.g. a reminder). Supports 1 or more separate bubbles (`items[]` with optional
+    // captioned hero image or `messages[]`) sent under ONE anti-ban proactive slot.
     if (kind === "proactive") {
-      const payload = proactiveTexts.length > 0 ? proactiveTexts : [String(message ?? "")];
+      const payload =
+        proactiveItems.length > 0
+          ? proactiveItems
+          : proactiveTexts.length > 0
+            ? proactiveTexts
+            : [String(message ?? "")];
       const queued = await session.queueProactive(phone_number, payload);
       return res.status(202).json({ ok: true, queued: true, position: queued.position, count: payload.length });
     }

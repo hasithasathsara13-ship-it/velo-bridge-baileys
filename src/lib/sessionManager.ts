@@ -24,6 +24,7 @@ import { pipeline } from "stream/promises";
 import * as QRCode from "qrcode";
 import { getSupabase } from "./supabase.js";
 import { AB, SendBlockedError, SendGuard } from "./antiBan.js";
+import { InboundTurnCoalescer } from "./inboundCoalescer.js";
 
 export { SendBlockedError } from "./antiBan.js";
 
@@ -1790,9 +1791,11 @@ export class Session {
         if (this.isRepeatedAutoText(phone, textForBot)) {
           console.warn(`[bot] no AI call for ${phone}: the same long message arrived 3+ times in 30 min (likely another bot's auto-reply)`);
         } else {
-          this.triggerBot(shopId, phone, textForBot, mediaType, mediaUrl, msgId || null, quotedContext).catch(
-            (e) => console.error("[bot]", e),
-          );
+          this.inboundCoalescer.queueText(shopId, phone, {
+            text: textForBot,
+            messageId: msgId || null,
+            quotedContext,
+          });
         }
       }
     } finally {
@@ -1823,46 +1826,39 @@ export class Session {
     return repeats >= 2;
   }
 
-  // ── Media-burst coalesce ────────────────────────────────────────────────
-  // WhatsApp albums arrive as many messages, each downloaded in parallel.
-  // Wait until every in-flight download for this customer has finished and
-  // the chat has been quiet for MEDIA_BOT_BURST_MS, then call the bot once
-  // (last photo in the burst). Text messages still fire immediately.
+  // ── Unified Inbound Turn Coalescer (text + media) ───────────────────────
+  // Prevents split-turn races when a customer sends a short text ("Meka thiyenwada")
+  // followed 1-2s later by a photo, or a photo followed by a text question, or rapid
+  // multi-line address bubbles / multi-photo albums.
+  private static readonly TEXT_BOT_BURST_MS = 2200;
   private static readonly MEDIA_BOT_BURST_MS = 2500;
 
-  private mediaBotBursts = new Map<string, {
-    timer: ReturnType<typeof setTimeout> | null;
-    inFlight: number;
-    shopId: string;
-    phone: string;
-    pending: {
-      text: string;
-      mediaType: "audio" | "image" | "document" | null;
-      mediaUrl: string | null;
-      messageId: string | null;
-      quotedContext?: QuotedContextResult | null;
-    } | null;
-  }>();
-
-  private mediaBurstKey(shopId: string, phone: string): string {
-    return `${shopId}:${phone}`;
-  }
+  private inboundCoalescer = new InboundTurnCoalescer<QuotedContextResult>({
+    textDelayMs: Session.TEXT_BOT_BURST_MS,
+    mediaDelayMs: Session.MEDIA_BOT_BURST_MS,
+    onFlush: (shopId, phone, payload) => {
+      if (payload.mediaType) {
+        const mediaDesc =
+          payload.mediaType === "image" && payload.mediaUrls.length > 1
+            ? `${payload.mediaUrls.length} images`
+            : payload.mediaType;
+        console.log(`[bot] inbound burst settled for ${phone} (with ${mediaDesc}) — one reply`);
+      }
+      this.triggerBot(
+        shopId,
+        phone,
+        payload.text,
+        payload.mediaType,
+        payload.mediaUrl,
+        payload.messageId,
+        payload.quotedContext || null,
+        payload.mediaUrls,
+      ).catch((e) => console.error("[bot]", e));
+    },
+  });
 
   private beginMediaBotBurst(shopId: string, phone: string): void {
-    const key = this.mediaBurstKey(shopId, phone);
-    const burst = this.mediaBotBursts.get(key) ?? {
-      timer: null,
-      inFlight: 0,
-      shopId,
-      phone,
-      pending: null,
-    };
-    burst.inFlight += 1;
-    if (burst.timer) {
-      clearTimeout(burst.timer);
-      burst.timer = null;
-    }
-    this.mediaBotBursts.set(key, burst);
+    this.inboundCoalescer.beginMedia(shopId, phone);
   }
 
   private queueMediaBotBurst(
@@ -1876,44 +1872,11 @@ export class Session {
       quotedContext?: QuotedContextResult | null;
     },
   ): void {
-    const burst = this.mediaBotBursts.get(this.mediaBurstKey(shopId, phone));
-    if (!burst) return;
-    if (pending.text || pending.mediaType) burst.pending = pending;
+    this.inboundCoalescer.queueMedia(shopId, phone, pending);
   }
 
   private endMediaBotBurst(shopId: string, phone: string): void {
-    const key = this.mediaBurstKey(shopId, phone);
-    const burst = this.mediaBotBursts.get(key);
-    if (!burst) return;
-    burst.inFlight = Math.max(0, burst.inFlight - 1);
-    if (burst.inFlight === 0) this.armMediaBotBurst(key);
-  }
-
-  private armMediaBotBurst(key: string): void {
-    const burst = this.mediaBotBursts.get(key);
-    if (!burst) return;
-    if (burst.timer) clearTimeout(burst.timer);
-    burst.timer = setTimeout(() => {
-      const current = this.mediaBotBursts.get(key);
-      if (!current) return;
-      if (current.inFlight > 0) {
-        this.armMediaBotBurst(key);
-        return;
-      }
-      const pending = current.pending;
-      this.mediaBotBursts.delete(key);
-      if (!pending) return;
-      console.log(`[bot] media burst settled for ${current.phone} — one reply`);
-      this.triggerBot(
-        current.shopId,
-        current.phone,
-        pending.text,
-        pending.mediaType,
-        pending.mediaUrl,
-        pending.messageId,
-        pending.quotedContext || null,
-      ).catch((e) => console.error("[bot]", e));
-    }, Session.MEDIA_BOT_BURST_MS);
+    this.inboundCoalescer.endMedia(shopId, phone);
   }
 
   private async handleOwnerSentMessage(msg: WAMessage): Promise<void> {
@@ -2055,6 +2018,7 @@ export class Session {
     mediaUrl: string | null,
     messageId: string | null = null,
     quotedContext: QuotedContextResult | null = null,
+    mediaUrls: string[] = [],
   ): Promise<void> {
     const key = `${shopId}:${phone}`;
     const seq = ++this.botSeqCounter;
@@ -2079,7 +2043,7 @@ export class Session {
           console.warn(`[bot] no AI call for ${phone}: reply would be blocked (${blocked})`);
           return;
         }
-        await withTimeout(this.runBotTurn(shopId, phone, text, mediaType, mediaUrl, messageId, quotedContext), BOT_TURN_WATCHDOG_MS, undefined);
+        await withTimeout(this.runBotTurn(shopId, phone, text, mediaType, mediaUrl, messageId, quotedContext, mediaUrls), BOT_TURN_WATCHDOG_MS, undefined);
       } finally {
         this.releaseBotSlot();
         if (this.botSeq.get(key) === seq) this.botSeq.delete(key);
@@ -2133,6 +2097,7 @@ export class Session {
     mediaUrl: string | null,
     messageId: string | null = null,
     quotedContext: QuotedContextResult | null = null,
+    mediaUrls: string[] = [],
   ): Promise<void> {
     const frontendUrl = process.env.FRONTEND_URL?.trim();
     const bridgeSecret = process.env.BRIDGE_SECRET?.trim() || "";
@@ -2146,6 +2111,9 @@ export class Session {
       if (mediaType && mediaUrl) {
         payload.media_type = mediaType;
         payload.media_url = mediaUrl;
+        if (mediaType === "image" && mediaUrls.length > 0) {
+          payload.media_urls = mediaUrls;
+        }
       }
       if (quotedContext) {
         payload.quoted_context = quotedContext;
@@ -3000,6 +2968,7 @@ export class Session {
    *  MUST re-scan a QR code / re-enter a pairing code to reconnect. */
   async destroy(): Promise<void> {
     this.stopped = true;
+    this.inboundCoalescer.clearAll();
     this.cancelPendingSaves();
     try { await this.sock?.logout(); } catch { /* ignore */ }
     try { this.sock?.end(undefined as any); } catch { /* ignore */ }

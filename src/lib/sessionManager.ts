@@ -2134,6 +2134,7 @@ export class Session {
         // the greeting leads and each product arrives as a tidy single bubble
         // instead of a photo album followed by a wall of captions.
         captioned_images?: Array<{ url?: string; caption?: string }>;
+        post_reply_images?: Array<{ url?: string; caption?: string }>;
         greeting_bubbles?: string[];
         media_dispatches?: Array<{
           dispatchId?: string;
@@ -2147,6 +2148,7 @@ export class Session {
       if (!res.ok || !data?.ok) return;
 
       const captionedImages = (data.captioned_images || []).filter((c) => c && typeof c.url === "string" && c.url.trim());
+      const postReplyImages = (data.post_reply_images || []).filter((c) => c && typeof c.url === "string" && c.url.trim());
       const rawDispatches = Array.isArray(data.media_dispatches) ? data.media_dispatches : [];
 
       // Nothing to send (paused bot, duplicate, quota…) — don't mark as read.
@@ -2157,6 +2159,7 @@ export class Session {
         (data.images || []).length > 0 ||
         videos.length > 0 ||
         captionedImages.length > 0 ||
+        postReplyImages.length > 0 ||
         (data.audios || []).length > 0;
       if (hasOutput) await this.markReadBeforeReply(phone);
 
@@ -2272,6 +2275,18 @@ export class Session {
           }
         }
 
+        // Send any post-reply image cards (e.g. Customer Feedback banner + link) AFTER reply text
+        for (const card of postReplyImages.slice(0, 5)) {
+          const url = String(card.url).trim();
+          if (
+            await this.sendReplyPiece(phone, "post-reply card", () =>
+              this.sendImage(phone, url, (card.caption || "").trim() || undefined, false),
+            )
+          ) {
+            await randomDelay(1000, 1800);
+          }
+        }
+
         if (data.reviews_link) {
           await randomDelay(800, 1200);
           await this.sendReplyPiece(phone, "reviews link", () => this.sendText(phone, `⭐ More reviews: ${data.reviews_link}`));
@@ -2311,6 +2326,18 @@ export class Session {
       for (const b of replyBubbles.slice(0, MAX_BOT_BUBBLES)) {
         if (await this.sendReplyPiece(phone, "reply text", () => this.sendText(phone, b))) {
           await randomDelay(800, 1500);
+        }
+      }
+
+      // 4. Send any post-reply image cards AFTER reply text
+      for (const card of postReplyImages.slice(0, 5)) {
+        const url = String(card.url).trim();
+        if (
+          await this.sendReplyPiece(phone, "post-reply card", () =>
+            this.sendImage(phone, url, (card.caption || "").trim() || undefined, false),
+          )
+        ) {
+          await randomDelay(1000, 1800);
         }
       }
 
